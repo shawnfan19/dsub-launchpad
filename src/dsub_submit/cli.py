@@ -776,6 +776,52 @@ def dqueue():
 
 
 # --------------------------------------------------------------------------- #
+# dinfo: what Batch itself says about a job (dstat calls a queued job RUNNING)
+# --------------------------------------------------------------------------- #
+def _render_batch_job(job: dict) -> str:
+    """`gcloud batch jobs describe` JSON -> state, machine, events in time order."""
+    status = job["status"]
+    ran = _fmt_duration(float(status.get("runDuration", "0s").rstrip("s")))
+    lines = [f"{status['state']}, run time {ran}"]
+    for instance in job.get("allocationPolicy", {}).get("instances", []):
+        policy = instance.get("policy", {})
+        gpus = [f"{a['count']} x {a['type']}" for a in policy.get("accelerators", [])]
+        lines.append(", ".join([policy.get("machineType", "?"), *gpus]))
+    lines += ["", "events (UTC)"]
+    # Batch lists events out of order; to the second is enough to sort them.
+    for e in sorted(status.get("statusEvents", []), key=lambda e: e["eventTime"][:19]):
+        text = re.sub(r" for job projects/\S+", "", e["description"])
+        lines.append(f"{e['eventTime'][5:19].replace('T', ' ')}  {text}")
+    return "\n".join(lines)
+
+
+def dinfo() -> None:
+    """`dinfo JOB_ID` -- why a job is (not) running, from `gcloud batch jobs describe`.
+
+    dstat (so `dqueue`) shows RUNNING for a job that still waits for quota or a VM, and
+    such a job has no logs for `dpeek`. Here the state is Batch's own: QUEUED, SCHEDULED
+    or RUNNING, and the events name the cause ("inadequate quotas", "STOCKOUT").
+    """
+    if len(sys.argv) != 2:
+        raise SystemExit("usage: dinfo JOB_ID")
+    # dsub names the Batch job <job-id>-0-0
+    name = sys.argv[1].removesuffix("-0-0") + "-0-0"
+    cmd = [
+        "gcloud", "batch", "jobs", "describe", name,
+        "--location", "us-central1", "--format", "json",
+    ]
+    print("+ " + " ".join(shlex.quote(c) for c in cmd), file=sys.stderr)
+    try:
+        result = subprocess.run(cmd, capture_output=True, text=True)
+    except FileNotFoundError:
+        raise SystemExit("gcloud not found on PATH — run on the AoU Workbench.")
+    if result.returncode != 0:
+        sys.stderr.write(result.stderr)
+        raise SystemExit(result.returncode)
+    print(_render_batch_job(json.loads(result.stdout)))
+
+
+# --------------------------------------------------------------------------- #
 # dpeek: stream a job's GCS log to the terminal (dsub ships no log viewer)
 # --------------------------------------------------------------------------- #
 _PEEK_STREAMS = {"out": "-stdout", "err": "-stderr", "log": ""}  # -> filename suffix

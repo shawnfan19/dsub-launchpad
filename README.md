@@ -108,6 +108,10 @@ data/checkpoint bucket, not a launcher problem.
   `dstat` filters. See a job's output with **`dpeek JOB_ID`** — `gsutil cat` of its stdout log
   (`dpeek JOB_ID err|log` for stderr/combined; pipe to `tail`/`grep`). Or `wait=true` for a
   single blocking debug job.
+- **RUNNING but no logs:** `dqueue` also shows RUNNING for a job that still waits for quota
+  or a VM. **`dinfo JOB_ID`** prints Batch's own state (QUEUED / SCHEDULED / RUNNING), the
+  machine, and the events in time order, which name the cause ("inadequate quotas",
+  "STOCKOUT").
 - **Killing jobs:** **`dkill JOB_ID ...`** — a `ddel050` wrapper (~ `scancel`). `dkill
   name=SUBSTR` kills every running job whose name matches and `dkill all` kills all of
   yours; both print the table first and prompt, since a sweep's GPU-hours can hide behind
