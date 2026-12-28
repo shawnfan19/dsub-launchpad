@@ -18,6 +18,7 @@ dqueue = "dsub_submit.cli:dqueue"
 dinfo = "dsub_submit.cli:dinfo"
 dpeek = "dsub_submit.cli:dpeek"
 dkill = "dsub_submit.cli:dkill"
+dclear = "dsub_submit.cli:dclear"
 
 [tool.setuptools.packages.find]
 where = ["src"]

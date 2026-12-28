@@ -709,6 +709,15 @@ def _render_status_table(tasks: list[dict]) -> str:
     return "\n".join([fmt(cols)] + [fmt(r) for r in rows])
 
 
+def _parse_duration(text: str) -> timedelta:
+    """`30m`, `12h`, `7d`, `1w` -> timedelta (the units dstat takes)."""
+    units = {"s": "seconds", "m": "minutes", "h": "hours", "d": "days", "w": "weeks"}
+    match = re.fullmatch(r"(\d+)([smhdw])", text)
+    if not match:
+        raise SystemExit(f"bad duration {text!r}: use a number and s, m, h, d or w, e.g. 7d")
+    return timedelta(**{units[match[2]]: int(match[1])})
+
+
 def _list_jobs(
     project: str, user: str, status: str, age: Optional[str] = None
 ) -> list[dict]:
@@ -718,13 +727,7 @@ def _list_jobs(
     dsub 0.5.0 ignores dstat's --status and --age on google-batch and returns every job
     Batch still has, so both are applied here.
     """
-    oldest = None
-    if age is not None:
-        units = {"s": "seconds", "m": "minutes", "h": "hours", "d": "days", "w": "weeks"}
-        match = re.fullmatch(r"(\d+)([smhdw])", age)
-        if not match:
-            raise SystemExit(f"bad age={age}: use a number and s, m, h, d or w, e.g. 7d")
-        oldest = datetime.now() - timedelta(**{units[match[2]]: int(match[1])})
+    oldest = None if age is None else datetime.now() - _parse_duration(age)
     # job-id/status/create-time only exist under --full
     cmd = _dstat_base(project, "us-central1", user, status) + ["--full", "--format", "json"]
     print("+ " + " ".join(shlex.quote(c) for c in cmd), file=sys.stderr)
@@ -940,6 +943,33 @@ def _delete_job(project: str, token: str, job_id: str) -> Optional[str]:
         return str(e)
 
 
+def _confirm_delete(tasks: list[dict]) -> list[str]:
+    """Show the jobs and ask; returns their ids, or exits unless the answer is yes."""
+    ids = list(dict.fromkeys(str(t["job-id"]) for t in tasks))
+    print(_render_status_table(tasks))
+    # Irreversible (delete_job drops the resource), and a sweep's worth of GPU
+    # hours can hide behind one substring -- show the set, then ask.
+    if not sys.stdin.isatty():
+        raise SystemExit(
+            f"refusing to delete {len(ids)} job(s) non-interactively; "
+            "pass explicit job ids to dkill"
+        )
+    if input(f"delete {len(ids)} job(s)? [y/N] ").strip().lower() not in ("y", "yes"):
+        raise SystemExit("aborted")
+    return ids
+
+
+def _delete_jobs(project: str, ids: list[str]) -> None:
+    """Send the deletes in parallel, print one line per job, exit 1 if any was refused."""
+    token = _access_token()
+    with ThreadPoolExecutor(max_workers=16) as pool:
+        errors = list(pool.map(lambda job_id: _delete_job(project, token, job_id), ids))
+    for job_id, error in zip(ids, errors):
+        print(f"{job_id}  {error or 'deletion requested'}")
+    if any(errors):
+        raise SystemExit(1)
+
+
 def _parse_kill_args(args: list[str]) -> tuple[Optional[str], list[str]]:
     """`dkill` argv -> (bulk selector, explicit job ids); exactly one side is set.
 
@@ -987,24 +1017,38 @@ def dkill():
         if not tasks:
             print(f"no running jobs matching {selector!r}" if selector else "no running jobs")
             return
-        ids = list(dict.fromkeys(str(t["job-id"]) for t in tasks))
-        print(_render_status_table(tasks))
-        # Irreversible (delete_job drops the resource), and a sweep's worth of GPU
-        # hours can hide behind one substring -- show the set, then ask.
-        if not sys.stdin.isatty():
-            raise SystemExit(
-                f"refusing to delete {len(ids)} job(s) non-interactively; pass explicit job ids"
-            )
-        if input(f"delete {len(ids)} job(s)? [y/N] ").strip().lower() not in ("y", "yes"):
-            raise SystemExit("aborted")
+        ids = _confirm_delete(tasks)
+    _delete_jobs(project, ids)
 
-    token = _access_token()
-    with ThreadPoolExecutor(max_workers=16) as pool:
-        errors = list(pool.map(lambda job_id: _delete_job(project, token, job_id), ids))
-    for job_id, error in zip(ids, errors):
-        print(f"{job_id}  {error or 'deletion requested'}")
-    if any(errors):
-        raise SystemExit(1)
+
+# --------------------------------------------------------------------------- #
+# dclear: drop old finished jobs from Batch's history (sibling console script)
+# --------------------------------------------------------------------------- #
+def dclear() -> None:
+    """`dclear older=DUR` -- delete the records of finished jobs, e.g. `dclear older=7d`.
+
+    Takes jobs that succeeded or failed and were submitted more than DUR ago, never a
+    running one; prints them and prompts first. Batch keeps no copy, so `dqueue JOB_ID` and
+    `dinfo` no longer work for them; the GCS logs (`dpeek`) and outputs stay.
+    """
+    project = os.environ.get("GOOGLE_CLOUD_PROJECT")
+    if not project:
+        raise SystemExit(
+            "GOOGLE_CLOUD_PROJECT unset — run on the AoU Workbench (or `source .env`)."
+        )
+    if len(sys.argv) != 2 or not sys.argv[1].startswith("older="):
+        raise SystemExit("usage: dclear older=DUR   (30m, 12h, 7d, 1w)")
+    older = sys.argv[1][len("older=") :]
+    newest = datetime.now() - _parse_duration(older)
+    tasks = [
+        t for t in _list_jobs(project, os.environ.get("USER", "jupyter"), "*")
+        if t["status"] in ("SUCCESS", "FAILURE", "CANCELED")
+        and datetime.fromisoformat(t["create-time"]) < newest
+    ]
+    if not tasks:
+        print(f"no finished jobs older than {older}")
+        return
+    _delete_jobs(project, _confirm_delete(tasks))
 
 
 if __name__ == "__main__":

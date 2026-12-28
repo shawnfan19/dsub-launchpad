@@ -120,6 +120,11 @@ data/checkpoint bucket, not a launcher problem.
   returns once Batch has accepted the deletes, so a job can stay RUNNING in `dqueue` for a
   while. It *deletes* the Batch job, so the job then disappears from `dqueue all` rather than
   showing as CANCELED. The GCS logs survive, so `dpeek JOB_ID` still works afterwards.
+- **Clearing old jobs:** **`dclear older=7d`** deletes the Batch records of finished jobs
+  submitted more than 7 days ago (`30m`, `12h`, `7d`, `1w`), never a running one; it prints
+  the table and prompts first. Batch keeps no copy, so `dinfo` and `dqueue JOB_ID` stop
+  working for them; logs and outputs in the bucket stay. Google documents an automatic
+  clean-up after 60 days, but 113-day-old jobs were still listed on 2026-12-28.
 
 ## Dry run
 
