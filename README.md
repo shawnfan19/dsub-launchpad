@@ -102,23 +102,24 @@ data/checkpoint bucket, not a launcher problem.
 - **After submit:** fire-and-forget (no `--wait`); prints each job-id and a ready-to-paste
   monitor command. Check status with **`dqueue`** — a thin `dstat050` wrapper with the
   invariant AoU flags baked in (no args = a `squeue`-like table of your RUNNING jobs:
-  JOB ID / NAME / STATUS / AGE; `dqueue all` = every status; `dqueue JOB_ID ...` = `--full`
-  detail). When history gets long, trim the view: a bare number caps to the newest N
-  (`dqueue all 20`) and `age=DUR` limits by recency (`dqueue all age=7d`) — both are native
-  `dstat` filters. See a job's output with **`dpeek JOB_ID`** — `gsutil cat` of its stdout log
+  JOB ID / NAME / STATUS / AGE; `dqueue failed` = only the jobs that failed; `dqueue all` =
+  every status; `dqueue JOB_ID ...` = `--full` detail). When history gets long, trim the
+  view: a bare number caps to the newest N (`dqueue all 20`) and `age=DUR` limits by recency
+  (`dqueue failed age=1d`). `dqueue` applies status and age itself, because dsub 0.5.0
+  ignores both on google-batch. See a job's output with **`dpeek JOB_ID`** — `gsutil cat` of its stdout log
   (`dpeek JOB_ID err|log` for stderr/combined; pipe to `tail`/`grep`). Or `wait=true` for a
   single blocking debug job.
 - **RUNNING but no logs:** `dqueue` also shows RUNNING for a job that still waits for quota
   or a VM. **`dinfo JOB_ID`** prints Batch's own state (QUEUED / SCHEDULED / RUNNING), the
   machine, and the events in time order, which name the cause ("inadequate quotas",
   "STOCKOUT").
-- **Killing jobs:** **`dkill JOB_ID ...`** — a `ddel050` wrapper (~ `scancel`). `dkill
-  name=SUBSTR` kills every running job whose name matches and `dkill all` kills all of
-  yours; both print the table first and prompt, since a sweep's GPU-hours can hide behind
-  one substring. Two `ddel` behaviours to expect: it blocks until Batch has torn the VM
-  down (Ctrl-C only abandons the wait — the delete is already sent), and it *deletes* the
-  Batch job, so the job then disappears from `dqueue all` rather than showing as CANCELED.
-  The GCS logs survive, so `dpeek JOB_ID` still works afterwards.
+- **Killing jobs:** **`dkill JOB_ID ...`** (~ `scancel`). `dkill name=SUBSTR` kills every
+  running job whose name matches and `dkill all` kills all of yours; both print the table
+  first and prompt, since a sweep's GPU-hours can hide behind one substring. It calls the
+  Batch API directly instead of `ddel050`, which waits for every VM to be torn down: `dkill`
+  returns once Batch has accepted the deletes, so a job can stay RUNNING in `dqueue` for a
+  while. It *deletes* the Batch job, so the job then disappears from `dqueue all` rather than
+  showing as CANCELED. The GCS logs survive, so `dpeek JOB_ID` still works afterwards.
 
 ## Dry run
 

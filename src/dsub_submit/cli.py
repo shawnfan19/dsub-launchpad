@@ -21,9 +21,11 @@ import shlex
 import subprocess
 import sys
 import tempfile
+import urllib.error
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Optional
 
@@ -707,56 +709,24 @@ def _render_status_table(tasks: list[dict]) -> str:
     return "\n".join([fmt(cols)] + [fmt(r) for r in rows])
 
 
-def dqueue():
-    """`dqueue [JOB_ID ... | all] [N] [age=DUR]` -- dstat050 for AoU Batch, flags baked in.
+def _list_jobs(
+    project: str, user: str, status: str, age: Optional[str] = None
+) -> list[dict]:
+    """Your jobs, newest first, as dstat task dicts (job-id/job-name/status/create-time):
+    those with this status ("*" = any), created within the last `age`.
 
-    - no args   -> table of your RUNNING jobs (JOB ID / NAME / STATUS / AGE), ~ squeue
-    - `all`     -> same table, every status (history)
-    - `N`       -> cap to the N newest (dstat lists create-time order), e.g. `dqueue all 20`
-    - `age=DUR` -> only jobs newer than DUR (dstat units: 7d, 12h, 1w) — history trimmer
-    - JOB_ID..  -> those jobs in --full detail, ~ scontrol show job
+    dsub 0.5.0 ignores dstat's --status and --age on google-batch and returns every job
+    Batch still has, so both are applied here.
     """
-    project = os.environ.get("GOOGLE_CLOUD_PROJECT")
-    if not project:
-        raise SystemExit(
-            "GOOGLE_CLOUD_PROJECT unset — run on the AoU Workbench (or `source .env`)."
-        )
-    base = lambda status: _dstat_base(
-        project, region="us-central1",
-        user=os.environ.get("USER", "jupyter"), status=status,
-    )
-
-    # Pull the table knobs out of argv: a dsub job-id is never all-digits, so a
-    # bare integer is unambiguously the top-N limit; age= mirrors the launcher's k=v.
-    limit = age = None
-    rest = []
-    for a in sys.argv[1:]:
-        if a.isdigit():
-            limit = a
-        elif a.startswith("age="):
-            age = a[len("age=") :]
-        else:
-            rest.append(a)
-    ALL = ("all", "-a", "--all")
-    ids = [a for a in rest if a not in ALL]
-
-    # Detail view: explicit job ids -> --full YAML, streamed (status=* so it
-    # finds the job whatever state it's in). Mirrors dsubmit's monitor line.
-    if ids:
-        cmd = base("*") + ["--jobs", *ids, "--full"]
-        print("+ " + " ".join(shlex.quote(c) for c in cmd), file=sys.stderr)
-        try:
-            os.execvp(cmd[0], cmd)  # replace process: stream output, propagate exit
-        except FileNotFoundError:
-            raise SystemExit(f"{cmd[0]} not found on PATH — is dsub050 installed?")
-
-    # Table view: parse JSON (job-id/status/create-time only exist under --full).
-    status = "*" if any(a in ALL for a in rest) else "RUNNING"
-    cmd = base(status) + ["--full", "--format", "json"]
-    if limit:
-        cmd += ["--limit", limit]
-    if age:
-        cmd += ["--age", age]
+    oldest = None
+    if age is not None:
+        units = {"s": "seconds", "m": "minutes", "h": "hours", "d": "days", "w": "weeks"}
+        match = re.fullmatch(r"(\d+)([smhdw])", age)
+        if not match:
+            raise SystemExit(f"bad age={age}: use a number and s, m, h, d or w, e.g. 7d")
+        oldest = datetime.now() - timedelta(**{units[match[2]]: int(match[1])})
+    # job-id/status/create-time only exist under --full
+    cmd = _dstat_base(project, "us-central1", user, status) + ["--full", "--format", "json"]
     print("+ " + " ".join(shlex.quote(c) for c in cmd), file=sys.stderr)
     try:
         result = subprocess.run(cmd, capture_output=True, text=True)
@@ -766,13 +736,68 @@ def dqueue():
         sys.stderr.write(result.stderr)
         raise SystemExit(result.returncode)
     tasks = json.loads(result.stdout or "[]")
+    if status != "*":
+        tasks = [t for t in tasks if t["status"] == status]
+    if oldest is not None:  # create-time is naive local time, as in _fmt_age
+        tasks = [t for t in tasks if datetime.fromisoformat(t["create-time"]) >= oldest]
+    return tasks
+
+
+def dqueue():
+    """`dqueue [JOB_ID ... | all | failed] [N] [age=DUR]` -- dstat050 for AoU Batch.
+
+    - no args   -> table of your RUNNING jobs (JOB ID / NAME / STATUS / AGE), ~ squeue
+    - `all`     -> same table, every status (history)
+    - `failed`  -> same table, only jobs that failed, e.g. `dqueue failed age=1d`
+    - `N`       -> cap to the N newest, e.g. `dqueue all 20`
+    - `age=DUR` -> only jobs newer than DUR (30m, 12h, 7d, 1w)
+    - JOB_ID..  -> those jobs in --full detail, ~ scontrol show job
+    """
+    project = os.environ.get("GOOGLE_CLOUD_PROJECT")
+    if not project:
+        raise SystemExit(
+            "GOOGLE_CLOUD_PROJECT unset — run on the AoU Workbench (or `source .env`)."
+        )
+    user = os.environ.get("USER", "jupyter")
+
+    # Pull the table knobs out of argv: a dsub job-id is never all-digits, so a
+    # bare integer is unambiguously the top-N limit; age= mirrors the launcher's k=v.
+    limit = age = None
+    rest = []
+    for a in sys.argv[1:]:
+        if a.isdigit():
+            limit = int(a)
+        elif a.startswith("age="):
+            age = a[len("age=") :]
+        else:
+            rest.append(a)
+    ALL = ("all", "-a", "--all")
+    ids = [a for a in rest if a not in ALL and a != "failed"]
+
+    # Detail view: explicit job ids -> --full YAML, streamed (status=* so it
+    # finds the job whatever state it's in). Mirrors dsubmit's monitor line.
+    if ids:
+        cmd = _dstat_base(project, "us-central1", user, "*") + ["--jobs", *ids, "--full"]
+        print("+ " + " ".join(shlex.quote(c) for c in cmd), file=sys.stderr)
+        try:
+            os.execvp(cmd[0], cmd)  # replace process: stream output, propagate exit
+        except FileNotFoundError:
+            raise SystemExit(f"{cmd[0]} not found on PATH — is dsub050 installed?")
+
+    # Table view
+    if "failed" in rest:
+        status, nothing = "FAILURE", "no failed jobs"
+    elif any(a in ALL for a in rest):
+        status, nothing = "*", "no jobs"
+    else:
+        status, nothing = "RUNNING", "no running jobs"
+    tasks = _list_jobs(project, user, status, age)
     if not tasks:
-        print("no jobs" if status == "*" else "no running jobs")
+        print(nothing)
         return
-    print(_render_status_table(tasks))
-    # Don't let a cap silently hide jobs: flag it when we return exactly `limit`.
-    if limit and len(tasks) == int(limit):
-        print(f"(showing newest {limit}; raise N or add age=DUR for more)", file=sys.stderr)
+    print(_render_status_table(tasks[:limit]))
+    if limit is not None and len(tasks) > limit:  # don't let a cap silently hide jobs
+        print(f"(newest {limit} of {len(tasks)})", file=sys.stderr)
 
 
 # --------------------------------------------------------------------------- #
@@ -872,37 +897,47 @@ def dpeek():
 
 
 # --------------------------------------------------------------------------- #
-# dkill: ddel050 wrapper (sibling console script, ~ SLURM scancel)
+# dkill: delete Batch jobs without waiting (sibling console script, ~ SLURM scancel)
 # --------------------------------------------------------------------------- #
-def _ddel_base(project: str, region: str, user: str) -> list[str]:
-    """The invariant AoU ddel050 invocation, minus the --jobs tail.
-
-    ddel would default --users to the OS user and --location to us-central1, but
-    pass both: it keeps this in step with _dstat_base, so the set dkill deletes is
-    always the set dqueue showed you.
-    """
-    return [
-        "ddel050",
-        "--provider", "google-batch",
-        "--project", project,
-        "--location", region,
-        "--users", user,
-    ]
+_BATCH_API = "https://batch.googleapis.com/v1"
 
 
-def _running_jobs(project: str, user: str) -> list[dict]:
-    """Your RUNNING jobs as dstat task dicts (job-id/job-name/status/create-time)."""
-    cmd = _dstat_base(project, "us-central1", user, "RUNNING") + [
-        "--full", "--format", "json",
-    ]
+def _access_token() -> str:
+    """The active gcloud account's token, for calling the Batch API directly."""
+    cmd = ["gcloud", "auth", "print-access-token"]
     try:
         result = subprocess.run(cmd, capture_output=True, text=True)
     except FileNotFoundError:
-        raise SystemExit(f"{cmd[0]} not found on PATH — is dsub050 installed?")
+        raise SystemExit("gcloud not found on PATH — run on the AoU Workbench.")
     if result.returncode != 0:
         sys.stderr.write(result.stderr)
         raise SystemExit(result.returncode)
-    return json.loads(result.stdout or "[]")
+    return result.stdout.strip()
+
+
+def _delete_job(project: str, token: str, job_id: str) -> Optional[str]:
+    """Ask Batch to delete one job: None once Batch accepts, else the reason it did not.
+
+    Batch answers with a long-running operation and tears the VM down on its own time.
+    ddel050 waits for that operation, job after job, which is what made dkill slow.
+    """
+    # dsub names the Batch job <job-id>-0-0
+    name = job_id.removesuffix("-0-0") + "-0-0"
+    request = urllib.request.Request(
+        f"{_BATCH_API}/projects/{project}/locations/us-central1/jobs/{name}",
+        method="DELETE",
+        headers={"Authorization": f"Bearer {token}"},
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=60):
+            return None
+    except urllib.error.HTTPError as e:
+        try:
+            return f"{e.code} {json.loads(e.read())['error']['message']}"
+        except (ValueError, KeyError, TypeError):
+            return f"{e.code} {e.reason}"
+    except OSError as e:  # no connection, or no answer in time
+        return str(e)
 
 
 def _parse_kill_args(args: list[str]) -> tuple[Optional[str], list[str]]:
@@ -927,17 +962,16 @@ def _parse_kill_args(args: list[str]) -> tuple[Optional[str], list[str]]:
 
 
 def dkill():
-    """`dkill JOB_ID... | name=SUBSTR | all` -- ddel050 for AoU Batch, ~ scancel.
+    """`dkill JOB_ID... | name=SUBSTR | all` -- delete AoU Batch jobs, ~ scancel.
 
     - JOB_ID..    -> delete exactly those (no lookup, no prompt: you named them)
     - name=SUBSTR -> every RUNNING job whose name contains SUBSTR; prompts first
     - all         -> every RUNNING job of yours; prompts first
 
-    Two ddel behaviours worth knowing: it issues a Batch delete_job and blocks until
-    the LRO completes, so it sits there for as long as the VM takes to tear down (a
-    GPU VM is the slow case) -- Ctrl-C only abandons the wait, the delete is already
-    sent. And because the job resource is deleted, it then vanishes from `dqueue all`
-    entirely; there is no CANCELED row afterwards, only the GCS logs (`dpeek`).
+    Returns once Batch has accepted the deletes, not once the VMs are gone: a job can
+    stay RUNNING in `dqueue` until its VM is torn down. And because the job resource is
+    deleted, it then vanishes from `dqueue all` entirely; there is no CANCELED row
+    afterwards, only the GCS logs (`dpeek`).
     """
     project = os.environ.get("GOOGLE_CLOUD_PROJECT")
     if not project:
@@ -948,7 +982,7 @@ def dkill():
     selector, ids = _parse_kill_args(sys.argv[1:])
 
     if selector is not None:
-        tasks = _running_jobs(project, user)
+        tasks = _list_jobs(project, user, "RUNNING")
         tasks = [t for t in tasks if selector in str(t.get("job-name", ""))]
         if not tasks:
             print(f"no running jobs matching {selector!r}" if selector else "no running jobs")
@@ -964,12 +998,13 @@ def dkill():
         if input(f"delete {len(ids)} job(s)? [y/N] ").strip().lower() not in ("y", "yes"):
             raise SystemExit("aborted")
 
-    cmd = _ddel_base(project, "us-central1", user) + ["--jobs", *ids]
-    print("+ " + " ".join(shlex.quote(c) for c in cmd), file=sys.stderr)
-    try:
-        os.execvp(cmd[0], cmd)  # replace process: stream ddel's output, propagate exit
-    except FileNotFoundError:
-        raise SystemExit(f"{cmd[0]} not found on PATH — is dsub050 installed?")
+    token = _access_token()
+    with ThreadPoolExecutor(max_workers=16) as pool:
+        errors = list(pool.map(lambda job_id: _delete_job(project, token, job_id), ids))
+    for job_id, error in zip(ids, errors):
+        print(f"{job_id}  {error or 'deletion requested'}")
+    if any(errors):
+        raise SystemExit(1)
 
 
 if __name__ == "__main__":
